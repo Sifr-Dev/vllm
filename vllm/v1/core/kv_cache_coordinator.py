@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from itertools import chain
 from operator import itemgetter
 
+from vllm.distributed.kv_events import AllBlocksCleared
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -392,8 +393,21 @@ class KVCacheCoordinator(ABC):
         )
         if not all(pool.can_reset_prefix_cache(deferred_blocks) for pool in pools):
             return False
+
+        # Pools may share an event queue (e.g. HiSparse host and device pools),
+        # so emit AllBlocksCleared once per queue. When events carry a medium,
+        # also deduplicate per medium so scoped clears are preserved.
+        scoped_events = hasattr(AllBlocksCleared, "medium")
+        seen_event_queues: set[tuple[int, object]] = set()
         for pool in pools:
-            pool._clear_prefix_cache()
+            emit_event = True
+            if pool.enable_kv_cache_events:
+                medium = getattr(pool, "medium", None) if scoped_events else None
+                event_key = (id(pool.kv_event_queue), medium)
+                emit_event = event_key not in seen_event_queues
+                seen_event_queues.add(event_key)
+            pool._clear_prefix_cache(emit_event=emit_event)
+
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
         return True
